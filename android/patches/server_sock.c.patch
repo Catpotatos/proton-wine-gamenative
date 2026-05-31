@@ -1,0 +1,50 @@
+diff --git a/server/sock.c b/server/sock.c
+index 0337d8d3220..30f13941277 100644
+--- a/server/sock.c
++++ b/server/sock.c
+@@ -3840,21 +3840,33 @@ static void ifchange_poll_event( struct fd *fd, int event )
+ 
+     /* create the socket we need for processing interface change notifications */
+     unix_fd = socket( PF_NETLINK, SOCK_RAW, NETLINK_ROUTE );
+-    if (unix_fd == -1)
++    if (unix_fd != -1)
+     {
+-        set_error( sock_get_ntstatus( errno ));
+-        return NULL;
++        fcntl( unix_fd, F_SETFL, O_NONBLOCK ); /* make socket nonblocking */
++        memset( &addr, 0, sizeof(addr) );
++        addr.nl_family = AF_NETLINK;
++        addr.nl_groups = RTMGRP_IPV4_IFADDR;
++        /* bind the socket to the special netlink kernel interface */
++        if (bind( unix_fd, (struct sockaddr *)&addr, sizeof(addr) ) == -1)
++        {
++            close( unix_fd );
++            unix_fd = -1;
++        }
+     }
+-    fcntl( unix_fd, F_SETFL, O_NONBLOCK ); /* make socket nonblocking */
+-    memset( &addr, 0, sizeof(addr) );
+-    addr.nl_family = AF_NETLINK;
+-    addr.nl_groups = RTMGRP_IPV4_IFADDR;
+-    /* bind the socket to the special netlink kernel interface */
+-    if (bind( unix_fd, (struct sockaddr *)&addr, sizeof(addr) ) == -1)
++    if (unix_fd == -1)
+     {
+-        close( unix_fd );
+-        set_error( sock_get_ntstatus( errno ));
+-        return NULL;
++        /* Some sandboxed environments (e.g. Android under SELinux) forbid creating
++         * or binding NETLINK_ROUTE sockets. Fall back to a dummy unconnected datagram
++         * socket that never becomes readable, so SIO_ADDRESS_LIST_CHANGE registers
++         * successfully but simply never reports a change, instead of failing the ioctl
++         * and breaking connectivity monitors and anti-cheat/netcode. */
++        unix_fd = socket( AF_UNIX, SOCK_DGRAM, 0 );
++        if (unix_fd == -1)
++        {
++            set_error( sock_get_ntstatus( errno ));
++            return NULL;
++        }
++        fcntl( unix_fd, F_SETFL, O_NONBLOCK );
+     }
+     if (!(ifchange = alloc_object( &ifchange_ops )))
+     {
