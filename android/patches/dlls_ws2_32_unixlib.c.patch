@@ -1,0 +1,214 @@
+diff --git a/dlls/ws2_32/unixlib.c b/dlls/ws2_32/unixlib.c
+index e0e1263e025..32d5f7f0a11 100644
+--- a/dlls/ws2_32/unixlib.c
++++ b/dlls/ws2_32/unixlib.c
+@@ -694,6 +694,48 @@ static BOOL addrinfo_in_list( const struct WS_addrinfo *list, const struct WS_ad
+     return FALSE;
+ }
+
++#ifdef __ANDROID__
++/* Android's bionic libc excludes AI_V4MAPPED and AI_ALL from its accepted
++ * flag mask and returns EAI_BADFLAGS if either is set, even though Windows
++ * applications may legitimately request them. Strip the flags before
++ * calling bionic getaddrinfo() and emulate the requested mapped IPv4
++ * results here instead of relying on libc support.
++ *
++ * The retry is only performed for genuine "no address" outcomes, so
++ * temporary or fatal resolver failures (EAI_AGAIN, EAI_FAIL, EAI_MEMORY,
++ * etc.) still propagate unchanged instead of being masked by a fallback
++ * query. */
++static BOOL is_no_address_error( int unix_ret )
++{
++    if (unix_ret == 0) return FALSE;
++#ifdef EAI_NONAME
++    if (unix_ret == EAI_NONAME) return TRUE;
++#endif
++#ifdef EAI_NODATA
++    if (unix_ret == EAI_NODATA) return TRUE;
++#endif
++#ifdef EAI_ADDRFAMILY
++    if (unix_ret == EAI_ADDRFAMILY) return TRUE;
++#endif
++    return FALSE;
++}
++
++/* frees an addrinfo list built by the AI_V4MAPPED emulation below; must not
++ * be passed to libc's freeaddrinfo() since it was not allocated by the
++ * resolver. */
++static void free_synthetic_addrinfo( struct addrinfo *list )
++{
++    while (list)
++    {
++        struct addrinfo *next = list->ai_next;
++        free( list->ai_addr );
++        free( list->ai_canonname );
++        free( list );
++        list = next;
++    }
++}
++#endif
++
+ static NTSTATUS unix_getaddrinfo( void *args )
+ {
+ #ifdef HAVE_GETADDRINFO
+@@ -701,10 +743,17 @@ static NTSTATUS unix_getaddrinfo( void *args )
+     const char *service = params->service;
+     const struct WS_addrinfo *hints = params->hints;
+     struct addrinfo unix_hints = {0};
+-    struct addrinfo *unix_info, *src;
++    struct addrinfo *unix_info = NULL, *src;
+     struct WS_addrinfo *dst, *prev = NULL;
+     unsigned int needed_size = 0;
+     int ret;
++#ifdef __ANDROID__
++    BOOL want_v4mapped = FALSE;
++    BOOL want_all = FALSE;
++    struct addrinfo *v4_info = NULL;
++    struct addrinfo *synthetic_info = NULL;
++    struct addrinfo *list;
++#endif
+
+     /* servname tweak required by OSX and BSD kernels */
+     if (service && !service[0]) service = "0";
+@@ -713,6 +762,21 @@ static NTSTATUS unix_getaddrinfo( void *args )
+     {
+         unix_hints.ai_flags = addrinfo_flags_to_unix( hints->ai_flags );
+
++#ifdef __ANDROID__
++        if (hints->ai_flags & WS_AI_V4MAPPED) want_v4mapped = TRUE;
++        else if (getenv( "WINE_ANDROID_FORCE_V4MAPPED" )
++                 && atoi( getenv( "WINE_ANDROID_FORCE_V4MAPPED" ) )
++                 && hints->ai_family == WS_AF_INET6)
++            want_v4mapped = TRUE;
++        want_all = hints->ai_flags & WS_AI_ALL;
++
++        if (unix_hints.ai_flags & AI_V4MAPPED) unix_hints.ai_flags &= ~AI_V4MAPPED;
++        if (unix_hints.ai_flags & AI_ALL) unix_hints.ai_flags &= ~AI_ALL;
++
++        TRACE( "hints: ai_flags %#x, ai_family %d, ai_socktype %d, ai_protocol %d\n",
++               hints->ai_flags, hints->ai_family, hints->ai_socktype, hints->ai_protocol );
++#endif
++
+         if (hints->ai_family)
+             unix_hints.ai_family = family_to_unix( hints->ai_family );
+
+@@ -752,10 +816,85 @@ static NTSTATUS unix_getaddrinfo( void *args )
+     }
+
+     ret = getaddrinfo( params->node, service, hints ? &unix_hints : NULL, &unix_info );
++
++#ifdef __ANDROID__
++    if (want_v4mapped && unix_hints.ai_family == AF_INET6 &&
++        ((want_all && !ret) || is_no_address_error( ret )))
++    {
++        struct addrinfo v4_hints = unix_hints;
++        int v4_ret;
++
++        v4_hints.ai_family = AF_INET;
++        v4_ret = getaddrinfo( params->node, service, &v4_hints, &v4_info );
++        if (!v4_ret)
++        {
++            TRACE( "AF_INET6 lookup returned no address (%d); using AI_V4MAPPED fallback\n", ret );
++            ret = 0;
++        }
++        else
++        {
++            v4_info = NULL;
++        }
++    }
++#endif
++
+     if (ret)
+         return addrinfo_err_from_unix( ret );
+
++#ifdef __ANDROID__
++    if (v4_info)
++    {
++        /* Reconstruct the resolver's IPv4 results as IPv4-mapped IPv6
++         * addresses (::ffff:a.b.c.d), matching Windows AI_V4MAPPED
++         * semantics. Keep this list separate from the native IPv6 results
++         * because the two lists have different allocators. */
++        struct addrinfo *mapped_head = NULL, *mapped_tail = NULL;
++
++        for (src = v4_info; src; src = src->ai_next)
++        {
++            struct addrinfo *node;
++            struct sockaddr_in6 *sin6;
++            struct sockaddr_in *sin4 = (struct sockaddr_in *)src->ai_addr;
++
++            if (src->ai_family != AF_INET || !src->ai_addr) continue;
++
++            if (!(node = calloc( 1, sizeof(*node) )) || !(sin6 = calloc( 1, sizeof(*sin6) )))
++            {
++                free( node );
++                continue;
++            }
++
++            sin6->sin6_family = AF_INET6;
++            sin6->sin6_port = sin4->sin_port;
++            sin6->sin6_addr.s6_addr[10] = 0xff;
++            sin6->sin6_addr.s6_addr[11] = 0xff;
++            memcpy( &sin6->sin6_addr.s6_addr[12], &sin4->sin_addr, sizeof(sin4->sin_addr) );
++
++            node->ai_flags = src->ai_flags;
++            node->ai_family = AF_INET6;
++            node->ai_socktype = src->ai_socktype;
++            node->ai_protocol = src->ai_protocol;
++            node->ai_addrlen = sizeof(*sin6);
++            node->ai_addr = (struct sockaddr *)sin6;
++            if (src->ai_canonname) node->ai_canonname = strdup( src->ai_canonname );
++
++            if (mapped_tail) mapped_tail->ai_next = node;
++            else mapped_head = node;
++            mapped_tail = node;
++        }
++
++        freeaddrinfo( v4_info );
++        synthetic_info = mapped_head;
++    }
++#endif
++
++#ifdef __ANDROID__
++    for (list = unix_info ? unix_info : synthetic_info; list;
++         list = list == unix_info ? synthetic_info : NULL)
++        for (src = list; src != NULL; src = src->ai_next)
++#else
+     for (src = unix_info; src != NULL; src = src->ai_next)
++#endif
+     {
+         needed_size += sizeof(struct WS_addrinfo);
+         if (src->ai_canonname)
+@@ -766,6 +905,9 @@ static NTSTATUS unix_getaddrinfo( void *args )
+     if (*params->size < needed_size)
+     {
+         *params->size = needed_size;
++#ifdef __ANDROID__
++        free_synthetic_addrinfo( synthetic_info );
++#endif
+         freeaddrinfo( unix_info );
+         return ERROR_INSUFFICIENT_BUFFER;
+     }
+@@ -774,7 +916,13 @@ static NTSTATUS unix_getaddrinfo( void *args )
+
+     memset( params->info, 0, needed_size );
+
++#ifdef __ANDROID__
++    for (list = unix_info ? unix_info : synthetic_info; list;
++         list = list == unix_info ? synthetic_info : NULL)
++        for (src = list; src != NULL; src = src->ai_next)
++#else
+     for (src = unix_info; src != NULL; src = src->ai_next)
++#endif
+     {
+         void *next = dst + 1;
+
+@@ -814,6 +962,9 @@ static NTSTATUS unix_getaddrinfo( void *args )
+         }
+     }
+
++#ifdef __ANDROID__
++    free_synthetic_addrinfo( synthetic_info );
++#endif
+     freeaddrinfo( unix_info );
+     return 0;
+ #else
